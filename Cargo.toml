@@ -1,9 +1,10 @@
 [package]
 name = "armin"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "A light Apple Music player for the Windows tray"
 repository = "https://github.com/dewa1t/armin"
+license = "MIT"
 publish = false
 
 [dependencies]

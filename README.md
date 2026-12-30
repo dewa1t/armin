@@ -87,4 +87,8 @@ Two settings look like easy memory savings but break full songs: `--disable-comp
 - Media keys do not wake the player after an idle shutdown. Use Play in the tray menu.
 - It depends on Apple's website, so a change there can break it. Armin tells you when that seems to have happened.
 
+## License
+
+[MIT](LICENSE). The download also contains other people's open source packages; their licenses are in its `licenses` folder.
+
 Armin is an unofficial project and is not affiliated with Apple. Apple Music is a trademark of Apple Inc.

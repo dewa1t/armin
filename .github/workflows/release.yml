@@ -21,13 +21,13 @@ jobs:
           if ($tag -ne $player -or $tag -ne $extension) { throw 'Versions do not match' }
       - run: cargo test --release --locked
       - run: cargo build --release --locked
+      - run: python tools/notices.py Armin/licenses
       - name: Package and publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          New-Item -ItemType Directory Armin | Out-Null
-          Copy-Item target/release/armin.exe, README.md Armin
+          Copy-Item target/release/armin.exe, README.md, LICENSE Armin
           Copy-Item extension Armin/extension -Recurse
           $zip = "Armin-$env:GITHUB_REF_NAME.zip"
           Compress-Archive Armin $zip
