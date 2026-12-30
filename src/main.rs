@@ -31,6 +31,17 @@ const START_LIMIT: Duration = Duration::from_secs(40);
 const SILENCE_LIMIT: Duration = Duration::from_secs(150);
 const LOG_EVERY: Duration = Duration::from_secs(300);
 
+/// Why music can't play, as (tray line, notification). player.js decides which one it is.
+fn trouble_text(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "changed" => ("Apple changed its player. Armin needs an update", "Apple seems to have changed its web player, so Armin can't play music until it is updated. Look for a new version at github.com/dewa1t/armin/releases"),
+        "down" => ("Apple Music has a problem. Try again later", "Apple Music is having problems right now. Try again later."),
+        "preview" => ("Only previews are playing", "Only previews are playing. Check that your Apple Music subscription is active. If it is, Apple may have changed its player and Armin needs an update."),
+        "drm" => ("Only previews are playing", "Only previews are playing, because the copy protection part of WebView2 is not working. Quit Armin, start it again and try once more."),
+        _ => ("Could not reach Apple Music. Press Play to retry", "Could not reach Apple Music. Check your internet connection, then press Play to retry."),
+    }
+}
+
 enum Msg { Page(String), Menu(String), Command(String), Hover(Option<win::Area>) }
 
 fn area(r: &Rect) -> win::Area {
@@ -53,7 +64,7 @@ fn parse_args() -> Args {
         match s.as_str() {
             "--play" => a.command = it.next().map(|l| format!("play {l}")),
             "--volume" => a.command = it.next().map(|v| format!("volume {v}")),       // 40, +1 or -1
-            "--toggle" | "--next" | "--previous" | "--show" | "--quit" => a.command = Some(s[2..].into()),
+            "--toggle" | "--next" | "--previous" | "--show" | "--startup" | "--quit" => a.command = Some(s[2..].into()),
             "--data" => a.data = it.next().map(PathBuf::from),                 // separate profile, for testing
             "--test" => a.test = true,                                       // muted, previews allowed, detailed log
             "--idle" => if let Some(n) = it.next().and_then(|v| v.parse().ok()) { a.idle = Duration::from_secs(n) },
@@ -98,7 +109,7 @@ fn icon(playing: bool) -> Icon {
     Icon::from_rgba(px, n as u32, n as u32).expect("icon size is fixed")
 }
 
-struct Tray { tray: TrayIcon, now: MenuItem, from: MenuItem, add: Submenu, toggle: MenuItem, volume: Submenu, volumes: Vec<(u32, CheckMenuItem)> }
+struct Tray { tray: TrayIcon, now: MenuItem, from: MenuItem, add: Submenu, toggle: MenuItem, startup: CheckMenuItem, volume: Submenu, volumes: Vec<(u32, CheckMenuItem)> }
 
 struct Engine { view: WebView, deadline: Instant, pinged: bool, ready: bool, last_playing: Instant, state: Value }
 
@@ -160,6 +171,21 @@ impl App {
         for (n, item) in &t.volumes { item.set_checked(*n as i64 == v); }
     }
 
+    /// Under --data (testing) the setting has its own name, so the real one is left alone.
+    fn startup_name(&self) -> &'static str { if self.args.data.is_none() { "Armin" } else { "Armin-test" } }
+
+    fn show_startup(&self) { if let Some(t) = &self.tray { t.startup.set_checked(win::starts_with_windows(self.startup_name())); } }
+
+    fn notify(&self, text: &str) -> bool { self.tray.as_ref().is_some_and(|t| win::notify(t.tray.window_handle() as _, text)) }
+
+    /// Explains why music can't play, in the tray and as a notification.
+    fn trouble(&mut self, kind: &str, detail: &str, fatal: bool) {
+        let (line, text) = trouble_text(kind);
+        if fatal { self.stop(kind, line); } else if !matches!(kind, "preview" | "drm") { self.status(line, false); }
+        let shown = self.notify(text);
+        self.log(json!({ "event": "trouble", "kind": kind, "detail": detail, "fatal": fatal, "shown": shown }));
+    }
+
     fn show_playlists(&self) {
         let Some(t) = &self.tray else { return };
         while t.add.remove_at(0).is_some() {}
@@ -178,6 +204,7 @@ impl App {
     fn hover(&mut self, over: Option<win::Area>) {
         match over {
             Some(a) => {
+                self.show_startup(); // it can also be changed in Task Manager
                 let p = self.proxy.clone();
                 let watching = win::watch_wheel(a, move |n| { let _ = p.send_event(Msg::Command(format!("volume {n:+}"))); });
                 if let Err(e) = &watching { self.log(json!({ "event": "error", "where": "scroll", "error": e.to_string() })); }
@@ -288,6 +315,14 @@ impl App {
                 }
                 "next" | "previous" => self.js(format!("window.__armin?.cmd('{cmd}')")),
                 "show" => self.show(),
+                "startup" => {
+                    let name = self.startup_name();
+                    if let Err(e) = win::set_start_with_windows(name, !win::starts_with_windows(name)) {
+                        self.log(json!({ "event": "error", "where": "startup setting", "error": e.to_string() }));
+                        self.notify("Could not change the Start with Windows setting.");
+                    }
+                    self.show_startup();
+                }
                 "quit" => { self.save(); self.log(json!({ "event": "quit" })); return true; }
                 _ => {}
             }
@@ -310,13 +345,17 @@ impl App {
                 self.log(json!({ "event": "playlists", "count": self.playlists.len() }));
             }
             Some("added") => {
-                let shown = self.tray.as_ref().is_some_and(|t| win::notify(t.tray.window_handle() as _, m["text"].as_str().unwrap_or("")));
+                let shown = self.notify(m["text"].as_str().unwrap_or(""));
                 self.log(json!({ "event": "add to playlist", "ok": m["ok"], "shown": shown, "text": if self.args.test { m["text"].clone() } else { Value::Null } }));
             }
             Some("signin") => { self.signing_in = true; self.status("Sign in to Apple Music", false); self.window.set_visible(true); self.window.set_focus(); }
+            Some("trouble") => self.trouble(m["kind"].as_str().unwrap_or(""), m["detail"].as_str().unwrap_or(""), m["fatal"] == true),
             Some("log") => {
                 if m["event"] == "ready" { e.ready = true; e.deadline = Instant::now() + SILENCE_LIMIT; }
-                if m["event"] == "error" { let text = format!("Error: {}", m["error"].as_str().unwrap_or("unknown")); self.status(&text, false); }
+                if m["event"] == "error" {
+                    let text = if m["where"] == "play" { "Could not play that. Press Play to retry".into() } else { format!("Error: {}", m["error"].as_str().unwrap_or("unknown")) };
+                    self.status(&text, false);
+                }
                 self.log(m);
             }
             Some("state") => {
@@ -374,7 +413,11 @@ impl App {
             e.deadline = Instant::now() + Duration::from_secs(30);
             self.js("window.__armin?.cmd('ping')".into());
         } else if e.ready { self.stop("no response", "The player stopped. Press Play to restart") }
-        else { self.stop("did not start", "Could not reach Apple Music. Press Play to retry") }
+        else {
+            // Our script never got to run: either nothing loaded, or Apple sent us to another page.
+            let moved = e.view.url().is_ok_and(|u| u.starts_with("https://") && !u.starts_with("https://embed.music.apple.com/"));
+            self.trouble(if moved { "changed" } else { "offline" }, "the player page did not start", true);
+        }
     }
 
     fn build_tray(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -383,16 +426,17 @@ impl App {
         let from = MenuItem::with_id("from", "-", false, None);
         let add = Submenu::new("Add to playlist", false);
         let toggle = item("toggle", "Play");
+        let startup = CheckMenuItem::with_id("startup", "Start with Windows", true, win::starts_with_windows(self.startup_name()), None);
         let level = self.saved["volume"].as_u64().unwrap_or(100) as u32;
         let volume = Submenu::new("Volume", true);
         let volumes: Vec<_> = VOLUMES.iter().map(|v| (*v, CheckMenuItem::with_id(format!("volume {v}"), format!("{v}%"), true, *v == level, None))).collect();
         for (_, i) in &volumes { volume.append(i)?; }
         let menu = Menu::new();
         menu.append_items(&[&now, &from, &add, &PredefinedMenuItem::separator(), &toggle, &item("next", "Next"), &item("previous", "Previous"), &volume,
-            &PredefinedMenuItem::separator(), &item("show", "Open player window"), &item("quit", "Quit")])?;
+            &PredefinedMenuItem::separator(), &item("show", "Open player window"), &startup, &item("quit", "Quit")])?;
         let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Armin").with_icon(icon(false)).build()?;
         if self.args.test { self.log(json!({ "event": "tray", "area": tray.rect().map(|r| area(&r)) })); }
-        self.tray = Some(Tray { tray, now, from, add, toggle, volume, volumes });
+        self.tray = Some(Tray { tray, now, from, add, toggle, startup, volume, volumes });
         Ok(())
     }
 }
@@ -412,7 +456,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.command.as_deref() == Some("quit") { return Ok(()); }
-    if args.data.is_none() { win::register_links(); }
+    if args.data.is_none() { win::register_links(); win::repair_startup("Armin"); }
 
     let p = proxy.clone();
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| { let _ = p.send_event(Msg::Menu(e.id.0.to_string())); })));

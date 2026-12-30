@@ -3,14 +3,14 @@
 use std::{cell::RefCell, collections::HashSet, fs::File, io::{Read, Write}, os::windows::io::FromRawHandle, time::Duration};
 use serde_json::{json, Value};
 use windows::{core::{w, HSTRING, PCWSTR}, Win32::{
-    Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, LPARAM, LRESULT, WPARAM},
+    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_CONNECTED, HANDLE, LPARAM, LRESULT, WPARAM},
     Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND},
     System::{
         Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS},
         LibraryLoader::GetModuleHandleW,
         Pipes::{ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT},
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2},
-        Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ},
+        Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ},
         Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     },
     UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIM_MODIFY, NOTIFYICONDATAW},
@@ -91,13 +91,50 @@ pub fn send(name: &str, msg: &str) -> bool {
     false
 }
 
+fn set_text(key: &str, name: PCWSTR, value: &str) -> windows::core::Result<()> {
+    let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), name, REG_SZ.0, Some(data.as_ptr().cast()), (data.len() * 2) as u32).ok() }
+}
+
+// Programs in RUN start at sign-in. Task Manager keeps its own on/off switch for each in RUN_SWITCH.
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_SWITCH: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+fn startup_command(name: &str) -> Option<String> {
+    let mut buf = [0u16; 2048];
+    let mut size = size_of_val(&buf) as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), &HSTRING::from(name), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)) };
+    r.is_ok().then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+}
+
+fn this_program() -> windows::core::Result<String> { Ok(format!("\"{}\"", std::env::current_exe()?.display())) }
+
+pub fn starts_with_windows(name: &str) -> bool {
+    let mut switch = [0u8; 64];
+    let mut size = switch.len() as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN_SWITCH), &HSTRING::from(name), RRF_RT_REG_BINARY, None, Some(switch.as_mut_ptr().cast()), Some(&mut size)) };
+    let switched_off = r.is_ok() && switch[0] & 1 == 1;
+    startup_command(name).is_some() && !switched_off
+}
+
+pub fn set_start_with_windows(name: &str, on: bool) -> windows::core::Result<()> {
+    let delete = |key: &str| {
+        let r = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name)) };
+        if r == ERROR_FILE_NOT_FOUND { Ok(()) } else { r.ok() }
+    };
+    delete(RUN_SWITCH)?;
+    if on { set_text(RUN, PCWSTR(HSTRING::from(name).as_ptr()), &this_program()?) } else { delete(RUN) }
+}
+
+/// Points an existing startup entry at this program, in case its folder was moved.
+pub fn repair_startup(name: &str) {
+    if let (Some(old), Ok(now)) = (startup_command(name), this_program()) && old != now { let _ = set_text(RUN, PCWSTR(HSTRING::from(name).as_ptr()), &now); }
+}
+
 /// Makes Windows open armin:// links with this program (current user only).
 pub fn register_links() {
     let Ok(exe) = std::env::current_exe() else { return };
-    let set = |key: &str, name: PCWSTR, value: &str| {
-        let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
-        unsafe { let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), name, REG_SZ.0, Some(data.as_ptr().cast()), (data.len() * 2) as u32); }
-    };
+    let set = |key: &str, name: PCWSTR, value: &str| { let _ = set_text(key, name, value); };
     set(r"Software\Classes\armin", PCWSTR::null(), "URL:Armin link");
     set(r"Software\Classes\armin", w!("URL Protocol"), "");
     set(r"Software\Classes\armin\shell\open\command", PCWSTR::null(), &format!("\"{}\" \"%1\"", exe.display()));
@@ -139,4 +176,34 @@ pub fn memory() -> Value {
         }
     }
     json!({ "taskmgr": taskmgr >> 20, "private": private >> 20, "procs": procs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_with_windows_follows_task_manager() {
+        let name = "Armin-unit-test"; // never the real entry
+        set_start_with_windows(name, true).unwrap();
+        assert!(starts_with_windows(name));
+        assert_eq!(startup_command(name).unwrap(), this_program().unwrap());
+
+        set_text(RUN, PCWSTR(HSTRING::from(name).as_ptr()), "\"C:\\old place\\armin.exe\"").unwrap();
+        repair_startup(name);
+        assert_eq!(startup_command(name).unwrap(), this_program().unwrap());
+
+        // Switched off in Task Manager: shown as off, and turning it on here works again.
+        let off = [3u8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN_SWITCH), &HSTRING::from(name), windows::Win32::System::Registry::REG_BINARY.0, Some(off.as_ptr().cast()), 12).ok().unwrap(); }
+        assert!(!starts_with_windows(name));
+        set_start_with_windows(name, true).unwrap();
+        assert!(starts_with_windows(name));
+
+        set_start_with_windows(name, false).unwrap();
+        assert!(!starts_with_windows(name) && startup_command(name).is_none());
+        repair_startup(name); // must not switch it back on
+        assert!(startup_command(name).is_none());
+        set_start_with_windows(name, false).unwrap(); // already off is fine
+    }
 }

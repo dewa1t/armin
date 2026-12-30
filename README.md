@@ -12,6 +12,8 @@ Armin uses about 140 MB of memory while playing and about 2 MB when idle.
 - Add the current track to one of your playlists
 - Volume in 1% steps: scroll on the tray icon
 - Media keys and the Windows media controls
+- **Start with Windows**, in the tray menu
+- Tells you why music won't play: no connection, only previews, or a change on Apple's side
 - After 10 minutes paused, the browser engine closes. Play picks up at the same track and second (stations start with new songs)
 
 ## Requirements
@@ -19,20 +21,31 @@ Armin uses about 140 MB of memory while playing and about 2 MB when idle.
 - Windows 11 (Windows 10 should work but is untested)
 - An Apple Music subscription. Without one, Apple only plays previews
 - A Chromium browser such as Brave, Chrome or Edge for the extension
-- To build: [Rust](https://rustup.rs) with the MSVC build tools and the Windows SDK
+- [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), which Windows 11 already has
 
 ## Install
 
-1. In PowerShell, from this folder:
+1. Download the newest `Armin-v….zip` from [Releases](https://github.com/dewa1t/armin/releases) and unpack it somewhere permanent, such as `Documents\Armin`. The browser extension runs from this folder, so keep it.
+2. Run `armin.exe`. Windows may warn you because the program is not signed. If you trust it, choose **More info**, then **Run anyway**.
+3. Sign in to Apple Music in the window that opens.
+4. In your browser, open the extensions page (`brave://extensions` or `chrome://extensions`), turn on **Developer mode**, choose **Load unpacked** and pick the `extension` folder.
+5. Reload any open Apple Music tabs. The first time you use the button, allow the browser to open Armin.
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\install.ps1
-   ```
+To start Armin when you sign in to Windows, right-click its tray icon and tick **Start with Windows**.
 
-   This builds Armin, puts it in `app\` and starts it. Run it again after pulling changes.
-2. Sign in to Apple Music in the window that opens.
-3. In your browser, open the extensions page (`brave://extensions` or `chrome://extensions`), turn on **Developer mode**, choose **Load unpacked** and pick the `extension` folder.
-4. Reload any open Apple Music tabs. The first time you use the button, allow the browser to open Armin.
+**Update:** quit Armin from the tray, replace the files with the new ones, start it again, and click the reload icon on the extension's card.
+
+**Remove:** untick **Start with Windows**, quit Armin, remove the extension, then delete the folder and `%LOCALAPPDATA%\armin`.
+
+### Build it yourself
+
+You need [Rust](https://rustup.rs) with the MSVC build tools and the Windows SDK. This builds Armin, puts it in `app\` and starts it:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+To publish a release, set the same version in `Cargo.toml` and `extension/manifest.json`, commit, and push a matching tag such as `v0.5.0`. GitHub builds the zip.
 
 ## Shortcuts
 
@@ -44,6 +57,7 @@ Bind these to keys with any hotkey tool. They control the running player.
 | `armin.exe --next`, `--previous` | Change track |
 | `armin.exe --volume 40`, `+1`, `-1` | Set or step the volume |
 | `armin.exe --play <link>` | Play an Apple Music link |
+| `armin.exe --startup` | Turn Start with Windows on or off |
 | `armin.exe --show`, `--quit` | Open the window, or quit |
 
 ## How it works
@@ -71,6 +85,6 @@ Two settings look like easy memory savings but break full songs: `--disable-comp
 - 256 kbps AAC, the most Apple's web player offers. No lossless.
 - Live radio cannot be added to playlists.
 - Media keys do not wake the player after an idle shutdown. Use Play in the tray menu.
-- It depends on Apple's website, so a change there can break it.
+- It depends on Apple's website, so a change there can break it. Armin tells you when that seems to have happened.
 
 Armin is an unofficial project and is not affiliated with Apple. Apple Music is a trademark of Apple Inc.

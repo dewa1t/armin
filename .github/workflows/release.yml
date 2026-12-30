@@ -1,0 +1,37 @@
+# Push a tag such as v0.5.0 to build Armin and publish the zip on the Releases page.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check that the tag, player and extension versions match
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME.TrimStart('v')
+          $player = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $extension = (Get-Content extension/manifest.json -Raw | ConvertFrom-Json).version
+          "tag $tag, player $player, extension $extension"
+          if ($tag -ne $player -or $tag -ne $extension) { throw 'Versions do not match' }
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Package and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory Armin | Out-Null
+          Copy-Item target/release/armin.exe, README.md Armin
+          Copy-Item extension Armin/extension -Recurse
+          $zip = "Armin-$env:GITHUB_REF_NAME.zip"
+          Compress-Archive Armin $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "Download ``$zip`` below and follow [Install](https://github.com/$env:GITHUB_REPOSITORY#install).`n`nSHA-256: ``$hash``" | Set-Content notes.md
+          gh release create $env:GITHUB_REF_NAME $zip --verify-tag --title "Armin $env:GITHUB_REF_NAME" --notes-file notes.md --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Could not publish the release' }

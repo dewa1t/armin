@@ -4,11 +4,69 @@
   const CFG = __CONFIG__;
   const send = o => window.ipc.postMessage(JSON.stringify(o));
   const log = (event, extra) => send({ t: 'log', event, ...extra });
+  send({ t: 'hello' }); // tells the tray that Apple's page answered
   const wait = ms => new Promise(r => setTimeout(r, ms));
   const STATES = ['none', 'loading', 'playing', 'paused', 'stopped', 'ended', 'seeking', '', 'waiting', 'stalled', 'completed'];
   const pageCountry = location.pathname.split('/')[1];
-  let mk, ui = {}, seq = 0, wanted = null, waitingForSignIn = false, setReady;
+  const PLAY_LIMIT = 45000;
+  let mk, ui = {}, seq = 0, wanted = null, waitingForSignIn = false, hasDrm = false, setReady;
   const ready = new Promise(r => { setReady = r; });
+
+  // Tells the user why music can't play. The wording is in main.rs. `fatal` closes the player.
+  const told = new Set();
+  function trouble(kind, detail, fatal = false) {
+    if (told.has(kind)) return;
+    told.add(kind);
+    send({ t: 'trouble', kind, fatal, detail: String(detail?.message || detail).slice(0, 200) });
+  }
+
+  // If Apple's page and scripts still load but the player doesn't work, Apple has changed something.
+  // If they don't load, it is the connection or Apple's servers.
+  async function diagnose() {
+    try {
+      const urls = [location.href, ...[...document.scripts].map(s => s.src).filter(Boolean)];
+      const [page] = await Promise.all(urls.map(u => fetch(u, { mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(10000) })));
+      return page.status >= 500 || page.status === 429 ? 'down' : 'changed';
+    } catch { return 'offline'; }
+  }
+
+  // The parts of Apple's player that Armin cannot work without.
+  function missingParts() {
+    const calls = ['setQueue', 'play', 'pause', 'seekToTime', 'skipToNextItem', 'skipToPreviousItem', 'authorize', 'addEventListener'];
+    const values = ['playbackState', 'isAuthorized', 'nowPlayingItem', 'currentPlaybackTime', 'storefrontCountryCode'];
+    return [...calls.filter(n => typeof mk[n] !== 'function'), ...values.filter(n => !(n in mk)), ...(typeof mk.api?.music === 'function' ? [] : ['api.music'])];
+  }
+
+  // One song that won't play is normal (region, removed, subscription). Several in a row, with nothing
+  // playing in between, means the player itself is broken.
+  const ACCOUNT = /SUBSCRIPTION|AUTHORIZATION|DEVICE_LIMIT|UPSELL|AGE_/, ORDINARY = /NOT_FOUND|UNAVAILABLE|RESTRICTED|UNSUPPORTED|GEO_BLOCK|ACCESS_DENIED/;
+  let attempt = null, suspicion = 0;
+  const failedLinks = new Set();
+  async function playFailed(where, e) {
+    fail(where, e);
+    const mine = attempt;
+    if (!mine) return;
+    attempt = null; // one failed attempt can report more than one error
+    const kind = await diagnose();
+    if (kind !== 'changed') return trouble(kind, e);
+    const why = [e?.name, e?.errorCode, e?.reason, e?.message || e].join(' ');
+    if (ORDINARY.test(why)) { if (!failedLinks.has(mine.link)) suspicion += 2; }
+    else if (!ACCOUNT.test(why)) suspicion += 3;
+    failedLinks.add(mine.link);
+    if (suspicion >= 6) trouble('changed', e);
+  }
+
+  // Runs every 2 seconds: notices music that never starts, and previews on a signed-in account.
+  let previews = 0;
+  function watch(s) {
+    if (s.state === 'playing' && (s.pos > 0 || s.kind === 'live')) {
+      attempt = null; suspicion = 0; failedLinks.clear();
+      for (const k of ['changed', 'offline', 'down']) told.delete(k);
+      previews = s.signedIn && s.kind === 'preview' ? previews + 1 : 0;
+      if (previews === 4) trouble(hasDrm ? 'preview' : 'drm', 'only previews');
+    } else if (s.state === 'paused') attempt = null;
+    if (attempt && Date.now() - attempt.since > PLAY_LIMIT) playFailed('play', new Error('nothing started playing'));
+  }
 
   // Full songs need a working DRM module; without one Apple falls back to previews.
   async function drm() {
@@ -53,6 +111,7 @@
     await ready;
     if (my !== seq) return;
     if (!mk.isAuthorized && !CFG.test) { waitingForSignIn = true; send({ t: 'signin' }); say('Sign in and your music will start.'); return; }
+    attempt = { link: req.link, since: Date.now() };
     try {
       say('Loading...');
       source = '';
@@ -69,7 +128,7 @@
       if (!station && req.pos > 5) await mk.seekToTime(req.pos);
       wanted = null;
       say('');
-    } catch (e) { fail('play', e); }
+    } catch (e) { if (my === seq) playFailed('play', e); } // otherwise something newer was picked
   }
 
   // Name of the playlist, album or station the music comes from.
@@ -165,6 +224,7 @@
       ui.info.textContent = s.title ? `${s.state}, ${s.pos}s of ${Math.round(dur)}s` + (s.kind === 'preview' ? ' (preview only)' : '') : '';
     }
     send(s);
+    return s;
   }
 
   function panel() {
@@ -187,15 +247,17 @@
 
   (async () => {
     for (let i = 0; i < 100 && !mk; i++) { try { mk = MusicKit.getInstance(); } catch {} if (!mk) await wait(250); }
-    if (!mk) { log('error', { where: 'startup', error: 'Apple player did not load' }); return; }
+    if (!mk) return trouble(await diagnose(), 'Apple player did not load', true);
     await wait(1000);
     for (const e of [...document.body.children]) if (!e.matches('audio,video,script') && !e.querySelector('audio,video')) e.remove();
+    const missing = missingParts();
+    if (missing.length) return trouble('changed', 'missing: ' + missing.join(', '), true);
     mk.bitrate = 256;
     mk.volume = CFG.test ? 0 : (CFG.volume ?? 100) / 100;
-    mk.addEventListener('mediaPlaybackError', e => fail('playback', e));
+    mk.addEventListener('mediaPlaybackError', e => playFailed('playback', e));
     mk.addEventListener('playbackStateDidChange', () => report());
     panel();
-    const hasDrm = await drm();
+    hasDrm = await drm();
     if (!hasDrm) say('DRM is not available, so only previews will play.');
     log('ready', { signedIn: !!mk.isAuthorized, drm: hasDrm, page: pageCountry });
     setReady();
@@ -206,7 +268,7 @@
     refresh();
     setInterval(refresh, 30 * 60 * 1000);
     setInterval(() => {
-      try { if (syncAccount() && waitingForSignIn) { waitingForSignIn = false; if (wanted) play(wanted); } report(); } catch (e) { fail('state', e); }
+      try { if (syncAccount() && waitingForSignIn) { waitingForSignIn = false; if (wanted) play(wanted); } watch(report()); } catch (e) { fail('state', e); }
     }, 2000);
-  })();
+  })().catch(async e => trouble(await diagnose(), e, true));
 })();
