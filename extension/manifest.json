@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Play in Armin",
+  "version": "1.0",
+  "description": "Sends Apple Music pages and links to the Armin tray player.",
+  "icons": {
+    "16": "icons/16.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "permissions": [
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "https://music.apple.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://music.apple.com/*"
+      ],
+      "js": [
+        "button.js"
+      ]
+    },
+    {
+      "matches": [
+        "https://music.apple.com/*"
+      ],
+      "js": [
+        "pause.js"
+      ],
+      "world": "MAIN"
+    }
+  ]
+}
