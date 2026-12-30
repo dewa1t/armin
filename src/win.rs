@@ -1,9 +1,11 @@
-//! Windows plumbing: single instance + commands over a named pipe, link registration, memory use.
+//! Windows plumbing: single instance + commands over a named pipe, link registration, HTTPS, encryption, memory use.
 
 use std::{cell::RefCell, collections::HashSet, fs::File, io::{Read, Write}, os::windows::io::FromRawHandle, time::Duration};
 use serde_json::{json, Value};
 use windows::{core::{w, HSTRING, PCWSTR}, Win32::{
-    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_CONNECTED, HANDLE, LPARAM, LRESULT, WPARAM},
+    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LPARAM, LRESULT, LocalFree, WPARAM},
+    Networking::WinHttp::*,
+    Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB},
     Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND},
     System::{
         Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS},
@@ -151,6 +153,61 @@ pub fn notify(tray_window: *mut core::ffi::c_void, text: &str) -> bool {
     (1..=8).any(|id| { d.uID = id; unsafe { Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() } })
 }
 
+/// Encrypts with a key that Windows keeps for this user, so a copied file is useless elsewhere.
+pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+    crypt(data, |i, o| unsafe { CryptProtectData(i, PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, o) })
+}
+
+pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    crypt(data, |i, o| unsafe { CryptUnprotectData(i, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, o) })
+}
+
+fn crypt(data: &[u8], f: impl Fn(*const CRYPT_INTEGER_BLOB, *mut CRYPT_INTEGER_BLOB) -> windows::core::Result<()>) -> Option<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    f(&input, &mut out).ok()?;
+    let result = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+    unsafe { LocalFree(Some(HLOCAL(out.pbData.cast()))); }
+    Some(result)
+}
+
+struct Http(*mut core::ffi::c_void);
+impl Http {
+    fn new(h: *mut core::ffi::c_void) -> windows::core::Result<Self> { if h.is_null() { Err(windows::core::Error::from_thread()) } else { Ok(Self(h)) } }
+}
+impl Drop for Http { fn drop(&mut self) { let _ = unsafe { WinHttpCloseHandle(self.0) }; } }
+
+/// One request through Windows' own HTTPS client: POST when there is a body, else GET. Gives the status and reply.
+pub fn https(agent: &str, host: &str, path: &str, authorization: &str, body: Option<&str>) -> windows::core::Result<(u32, String)> {
+    request(agent, host, 443, WINHTTP_FLAG_SECURE, path, authorization, body)
+}
+
+fn request(agent: &str, host: &str, port: u16, flags: WINHTTP_OPEN_REQUEST_FLAGS, path: &str, authorization: &str, body: Option<&str>) -> windows::core::Result<(u32, String)> {
+    let headers: Vec<u16> = format!("Authorization: {authorization}\r\nContent-Type: application/json\r\n").encode_utf16().collect();
+    let verb = if body.is_some() { w!("POST") } else { w!("GET") };
+    let body = body.unwrap_or("").as_bytes();
+    unsafe {
+        let session = Http::new(WinHttpOpen(&HSTRING::from(agent), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
+        WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 30_000)?;
+        let server = Http::new(WinHttpConnect(session.0, &HSTRING::from(host), port, 0))?;
+        let r = Http::new(WinHttpOpenRequest(server.0, verb, &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags))?;
+        // A redirect would hand the token to another address.
+        WinHttpSetOption(Some(r.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()))?;
+        WinHttpSendRequest(r.0, Some(&headers), Some(body.as_ptr().cast()), body.len() as u32, body.len() as u32, 0)?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
+        let (mut status, mut size) = (0u32, 4u32);
+        WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some((&raw mut status).cast()), &mut size, std::ptr::null_mut())?;
+        let mut reply = Vec::new();
+        while reply.len() < 65536 {
+            let (mut part, mut got) = ([0u8; 4096], 0u32);
+            WinHttpReadData(r.0, part.as_mut_ptr().cast(), part.len() as u32, &mut got)?;
+            if got == 0 { break; }
+            reply.extend(&part[..got as usize]);
+        }
+        Ok((status, String::from_utf8_lossy(&reply).into_owned()))
+    }
+}
+
 /// Memory of this process and everything it started, in MB. `taskmgr` matches Task Manager's column.
 pub fn memory() -> Value {
     let (mut taskmgr, mut private, mut procs) = (0usize, 0usize, 0u32);
@@ -181,6 +238,53 @@ pub fn memory() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_are_encrypted_and_come_back() {
+        let hidden = protect(b"my token").unwrap();
+        assert!(!hidden.windows(8).any(|w| w == b"my token"));
+        assert_eq!(unprotect(&hidden).unwrap(), b"my token");
+        assert!(unprotect(b"damaged").is_none());
+    }
+
+    /// Answers one request on this PC with `reply` and returns our result and what was received.
+    fn one_request(reply: &'static str, body: Option<&str>) -> (windows::core::Result<(u32, String)>, String) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let end = body.unwrap_or("\r\n\r\n").to_string();
+        let seen = std::thread::spawn(move || {
+            let (mut c, _) = server.accept().unwrap();
+            let (mut all, mut part) = (Vec::new(), [0u8; 4096]);
+            while !all.ends_with(end.as_bytes()) { let n = c.read(&mut part).unwrap(); if n == 0 { break; } all.extend(&part[..n]); }
+            c.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8(all).unwrap()
+        });
+        let r = request("test-client/1.0", "127.0.0.1", port, WINHTTP_OPEN_REQUEST_FLAGS(0), "/1/x", "Token abc", body);
+        (r, seen.join().unwrap())
+    }
+
+    #[test]
+    fn requests_are_sent_whole_and_redirects_are_not_followed() {
+        let body = "{\"track\":\"Zażółć 東京\"}";
+        let (r, seen) = one_request("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", Some(body));
+        assert_eq!(r.unwrap(), (200, "ok".into()));
+        assert!(seen.starts_with("POST /1/x HTTP/1.1\r\n") && seen.contains("Authorization: Token abc\r\n") && seen.contains("User-Agent: test-client/1.0\r\n") && seen.ends_with(body), "{seen}");
+
+        let (r, seen) = one_request("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", None);
+        assert_eq!(r.unwrap().0, 302);
+        assert!(seen.starts_with("GET /1/x "));
+
+        let (r, _) = one_request("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", Some("{}"));
+        assert_eq!(r.unwrap().0, 401);
+    }
+
+    /// Needs the internet: cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn listenbrainz_answers() {
+        let (status, body) = https("test-client/1.0", "api.listenbrainz.org", "/1/validate-token", "Token 00000000-0000-0000-0000-000000000000", None).unwrap();
+        assert!(status == 200 && serde_json::from_str::<Value>(&body).unwrap()["valid"] == false, "{status} {body}");
+    }
 
     #[test]
     fn start_with_windows_follows_task_manager() {

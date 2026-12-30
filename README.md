@@ -13,6 +13,7 @@ Armin uses about 140 MB of memory while playing and about 2 MB when idle.
 - Volume in 1% steps: scroll on the tray icon
 - Media keys and the Windows media controls
 - **Start with Windows**, in the tray menu
+- Optional [ListenBrainz](https://listenbrainz.org) listening history, off by default
 - Tells you why music won't play: no connection, only previews, or a change on Apple's side
 - After 10 minutes paused, the browser engine closes. Play picks up at the same track and second (stations start with new songs)
 
@@ -58,7 +59,19 @@ Bind these to keys with any hotkey tool. They control the running player.
 | `armin.exe --volume 40`, `+1`, `-1` | Set or step the volume |
 | `armin.exe --play <link>` | Play an Apple Music link |
 | `armin.exe --startup` | Turn Start with Windows on or off |
+| `armin.exe --listenbrainz <token>`, `off` | Connect or disconnect ListenBrainz |
 | `armin.exe --show`, `--quit` | Open the window, or quit |
+
+## ListenBrainz
+
+Armin can add the songs you listen to to your ListenBrainz profile. Your listening history there is public.
+
+1. Copy your user token from [listenbrainz.org/settings](https://listenbrainz.org/settings/).
+2. In the Armin folder, run `.\armin.exe --listenbrainz <token>`. A notification says whether it worked.
+
+A song counts after half of it or 4 minutes, whichever comes first. Previews and live radio are not sent. Without a connection, up to 1,000 songs wait on your PC and are sent later.
+
+To disconnect, run `.\armin.exe --listenbrainz off`. This also deletes the token and any songs still waiting. Songs already on ListenBrainz stay there.
 
 ## How it works
 
@@ -68,7 +81,8 @@ Full Apple Music songs are encrypted, and Apple has no playback SDK for Windows 
 |---|---|
 | `src/main.rs` | Tray, commands, starting and stopping the engine |
 | `src/player.js` | Runs inside Apple's page. If Apple changes its site, look here first |
-| `src/win.rs` | Windows parts: single instance, link registration, scroll, notifications |
+| `src/scrobble.rs` | ListenBrainz: counting, sending and retrying |
+| `src/win.rs` | Windows parts: single instance, link registration, scroll, notifications, HTTPS |
 | `extension/` | The browser button. It opens `armin://` links |
 
 Two settings look like easy memory savings but break full songs: `--disable-component-update` stops the DRM module from loading, and blocking `*.mp4` blocks the songs themselves.
@@ -77,6 +91,7 @@ Two settings look like easy memory savings but break full songs: `--disable-comp
 
 - You sign in on Apple's page. Armin does not see or store your password.
 - The session, last played item and a small log (memory use and errors, no song titles) stay in `%LOCALAPPDATA%\armin`.
+- Only if you connect ListenBrainz: Armin sends it each song's title, artist, album, length, ISRC code and start time, plus Armin's name and version. Your token is stored encrypted, and unsent songs are kept in the same folder until they go through.
 - The player only opens Apple's pages, and only Apple Music links are accepted.
 - To save memory, Chromium's site isolation is turned off inside the player. This does not affect your browser.
 

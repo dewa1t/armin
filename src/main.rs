@@ -3,9 +3,11 @@
 //! The tray part is always on and tiny. The "engine" (WebView2 running Apple's own embed player)
 //! exists only while music is needed and is closed after a long pause.
 
+mod scrobble;
 mod win;
 
-use std::{fs::OpenOptions, io::Write, path::PathBuf, time::{Duration, Instant, SystemTime}};
+use std::{fs::OpenOptions, io::Write, path::PathBuf, sync::mpsc, time::{Duration, Instant, SystemTime}};
+use scrobble::{Job, News};
 use serde_json::{json, Value};
 use tao::{
     dpi::LogicalSize,
@@ -42,7 +44,7 @@ fn trouble_text(kind: &str) -> (&'static str, &'static str) {
     }
 }
 
-enum Msg { Page(String), Menu(String), Command(String), Hover(Option<win::Area>) }
+enum Msg { Page(String), Menu(String), Command(String), Hover(Option<win::Area>), Listens(News) }
 
 fn area(r: &Rect) -> win::Area {
     let (x, y) = (r.position.x as i32, r.position.y as i32);
@@ -64,6 +66,7 @@ fn parse_args() -> Args {
         match s.as_str() {
             "--play" => a.command = it.next().map(|l| format!("play {l}")),
             "--volume" => a.command = it.next().map(|v| format!("volume {v}")),       // 40, +1 or -1
+            "--listenbrainz" => a.command = it.next().map(|t| format!("listenbrainz {t}")), // a token, or off
             "--toggle" | "--next" | "--previous" | "--show" | "--startup" | "--quit" => a.command = Some(s[2..].into()),
             "--data" => a.data = it.next().map(PathBuf::from),                 // separate profile, for testing
             "--test" => a.test = true,                                       // muted, previews allowed, detailed log
@@ -128,11 +131,15 @@ struct App {
     text: String,
     source: String,
     playlists: Vec<(String, String)>,
+    counter: scrobble::Counter,
+    listens: Option<mpsc::Sender<Job>>, // only when ListenBrainz is connected
 }
+
+fn unix_time() -> u64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
 impl App {
     fn log(&self, mut v: Value) {
-        v["time"] = json!(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        v["time"] = json!(unix_time());
         v["mem"] = win::memory();
         let path = self.data.join("player-log.jsonl");
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) { let _ = std::fs::rename(&path, self.data.join("player-log.old.jsonl")); }
@@ -177,6 +184,15 @@ impl App {
     fn show_startup(&self) { if let Some(t) = &self.tray { t.startup.set_checked(win::starts_with_windows(self.startup_name())); } }
 
     fn notify(&self, text: &str) -> bool { self.tray.as_ref().is_some_and(|t| win::notify(t.tray.window_handle() as _, text)) }
+
+    /// Hands something to the ListenBrainz worker, starting it if needed.
+    fn listenbrainz(&mut self, job: Option<Job>) {
+        let jobs = self.listens.get_or_insert_with(|| {
+            let p = self.proxy.clone();
+            scrobble::start(&self.data, move |n| { let _ = p.send_event(Msg::Listens(n)); })
+        });
+        if let Some(job) = job { let _ = jobs.send(job); }
+    }
 
     /// Explains why music can't play, in the tray and as a notification.
     fn trouble(&mut self, kind: &str, detail: &str, fatal: bool) {
@@ -293,6 +309,10 @@ impl App {
             if let Some((id, name)) = self.playlists.iter().find(|p| p.0 == id) {
                 self.js(format!("window.__armin?.cmd('add',{})", json!({ "id": id, "name": name })));
             }
+        } else if let Some(arg) = cmd.strip_prefix("listenbrainz ").map(str::trim) {
+            if arg == "off" { self.listenbrainz(Some(Job::Off)); }
+            else if scrobble::is_token(arg) { self.listenbrainz(Some(Job::Connect(arg.into()))); }
+            else { self.notify("That is not a ListenBrainz token. Copy it from listenbrainz.org/settings"); }
         } else if let Some(arg) = cmd.strip_prefix("volume ") {
             let Ok(n) = arg.parse::<i64>() else { return false };
             let relative = arg.starts_with(['+', '-']);
@@ -364,6 +384,7 @@ impl App {
                 let paused_for = e.last_playing.elapsed();
                 let changed = e.state["state"] != m["state"] || e.state["title"] != m["title"] || e.state["source"] != m["source"];
                 e.state = m.clone();
+                if self.listens.is_some() && let Some(job) = self.counter.observe(&m, Instant::now(), unix_time()) { self.listenbrainz(Some(job)); }
                 self.update_add();
                 let title = m["title"].as_str().unwrap_or("");
                 if !title.is_empty() {
@@ -473,7 +494,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if saved["link"].as_str().and_then(clean_link).is_none() { saved["link"] = Value::Null; }
     let first_run = !data.join("profile").exists();
     let ctx = WebContext::new(Some(data.join("profile")));
-    let mut app = App { args, data, proxy, window, ctx, engine: None, tray: None, saved, signing_in: false, last_log: Instant::now(), label: String::new(), text: String::new(), source: String::new(), playlists: Vec::new() };
+    let mut app = App { args, data, proxy, window, ctx, engine: None, tray: None, saved, signing_in: false, last_log: Instant::now(), label: String::new(), text: String::new(), source: String::new(), playlists: Vec::new(), counter: Default::default(), listens: None };
 
     event_loop.run(move |event, _, flow| {
         let mut quit = false;
@@ -481,6 +502,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::NewEvents(StartCause::Init) => {
                 if let Err(e) = app.build_tray() { app.log(json!({ "event": "error", "where": "tray", "error": e.to_string() })); }
                 app.log(json!({ "event": "started" }));
+                if scrobble::is_connected(&app.data) { app.listenbrainz(None); }
                 match app.args.command.take() {
                     Some(c) => quit = app.command(&c),
                     None if first_run && !app.args.test => { app.signing_in = true; app.show(); }
@@ -491,6 +513,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => app.window.set_visible(false),
             Event::UserEvent(Msg::Page(m)) => app.page(&m),
             Event::UserEvent(Msg::Hover(over)) => app.hover(over),
+            Event::UserEvent(Msg::Listens(News::Tell(text))) => { app.notify(&text); }
+            Event::UserEvent(Msg::Listens(News::Log(v))) => app.log(v),
             Event::UserEvent(Msg::Menu(m)) | Event::UserEvent(Msg::Command(m)) => quit = app.command(&m),
             _ => {}
         }

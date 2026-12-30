@@ -213,7 +213,7 @@
     const full = (a.durationInMillis || 0) / 1000, dur = mk.currentPlaybackDuration || 0;
     const live = !!(a.isLive || it?.isLiveRadioStation);
     const s = { t: 'state', signedIn: !!mk.isAuthorized, previewOnly: !!mk.previewOnly, state: STATES[mk.playbackState] ?? String(mk.playbackState),
-      source, title: a.name || it?.title || '', artist: a.artistName || '', index: Math.max(0, mk.nowPlayingItemIndex ?? 0), pos: Math.round(mk.currentPlaybackTime || 0),
+      source, title: a.name || it?.title || '', artist: a.artistName || '', album: a.albumName || '', isrc: a.isrc || '', ms: Math.round(a.durationInMillis || dur * 1000), index: Math.max(0, mk.nowPlayingItemIndex ?? 0), pos: Math.round(mk.currentPlaybackTime || 0),
       kind: !it ? 'none' : live ? 'live' : full && dur && dur + 5 < full ? 'preview' : 'full' };
     if (s.title && s.pos > 0) last = { onLast: s.index >= (mk.queue?.length || 1) - 1, left: dur - s.pos };
     s.finished = ['stopped', 'ended', 'completed'].includes(s.state) && !!last && last.onLast && last.left < 6;
