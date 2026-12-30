@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Play in Armin",
-  "version": "1.0",
+  "version": "0.4.0",
   "description": "Sends Apple Music pages and links to the Armin tray player.",
   "icons": {
     "16": "icons/16.png",
